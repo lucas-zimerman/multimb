@@ -1,0 +1,1177 @@
+#!/usr/bin/env python3
+"""multimb: one dashboard for every agent started with mb (multibranch-cloner).
+
+Agents started here run `mb clone` / `mb open` inside a private tmux server, so they keep
+running when the dashboard closes. Agents started by hand in other terminals are listed too.
+"""
+import base64
+import curses
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import asdict, dataclass, replace
+
+CONFIG_DIR = os.environ.get("MULTIMB_CONFIG") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "multimb")
+PROJECTS_FILE = os.path.join(CONFIG_DIR, "projects")
+TMUX_CONF = os.path.join(CONFIG_DIR, "tmux.conf")
+TMUX = ["tmux", "-u", "-L", os.environ.get("MULTIMB_SOCKET", "multimb"), "-f", TMUX_CONF]
+
+# No prefix key: everything except Ctrl-Q reaches the agent (Claude uses Ctrl-B itself).
+TMUX_CONF_TEXT = """\
+# Written by multimb on every start; edits are overwritten.
+set -g prefix None
+bind -n C-q detach-client
+set -g mouse on
+set -g remain-on-exit on
+set -g history-limit 50000
+set -g escape-time 10
+set -g focus-events on
+set -g set-clipboard on
+set -g allow-passthrough on
+set -g extended-keys on
+set -g default-terminal "tmux-256color"
+set -as terminal-features ",*:RGB:extkeys"
+set -g status-style "bg=colour236,fg=colour252"
+set -g status-left " #{@label} "
+set -g status-left-length 100
+set -g status-right " Ctrl-Q: back to multimb "
+set -g status-right-length 40
+set -g window-status-format ""
+set -g window-status-current-format ""
+"""
+
+WORKING, WAITING, DONE, IDLE, EXITED, STOPPED, OFFLINE = (
+    "working", "needs you", "finished", "idle", "exited", "stopped", "offline")
+ORDER = [WAITING, DONE, WORKING, IDLE, OFFLINE, EXITED, STOPPED]
+ICON = {WORKING: "●", WAITING: "!", DONE: "✓", IDLE: "○", EXITED: "✗", OFFLINE: "?", STOPPED: "·"}
+QUIET_SECONDS = 4  # non-Claude agents: no output for this long means they stopped working
+
+
+def run(args, **kw):
+    """Runs a command quietly; never raises. Returns a CompletedProcess."""
+    try:
+        return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              errors="replace", timeout=kw.pop("timeout", 10), **kw)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(args, 1, "", str(e))
+
+
+def finished_sound():
+    """Command that plays ~/.config/multimb/finished.<any audio type>, or None."""
+    files = glob.glob(os.path.join(glob.escape(CONFIG_DIR), "finished.*"))
+    player = shutil.which("paplay") or shutil.which("afplay")
+    return [player, files[0]] if files and player and os.path.exists(files[0]) else None
+
+
+# ---------------------------------------------------------------- projects and clones
+
+# A project is identified by its "root": the path, or "path [ssh command]" when it is remote.
+NAMES = {}    # root -> name given by the user, or ""
+REMOTES = {}  # root -> (Remote, path on that machine)
+
+
+def read_projects_file():
+    """Rows of [path, name, ssh command], the last two possibly empty."""
+    try:
+        with open(PROJECTS_FILE) as f:
+            rows = [(line.rstrip("\n").split("\t") + ["", ""])[:3] for line in f]
+    except FileNotFoundError:
+        return []
+    return [[col.strip() for col in row] for row in rows if row[0].strip()]
+
+
+def load_projects():
+    """Roots of the registered projects, without local ones that are gone (unmounted drive)."""
+    hosts, roots = {}, []
+    for path, name, ssh in read_projects_file():
+        root = f"{path} [{ssh}]" if ssh else path
+        if ssh:
+            remote = hosts.setdefault(ssh, None) or Remote(ssh)
+            hosts[ssh] = remote
+            remote.roots[path] = root
+            REMOTES[root] = remote, path
+        elif not os.path.isdir(path):
+            continue
+        NAMES[root] = name
+        roots.append(root)
+    return roots
+
+
+def all_remotes():
+    return list({id(remote): remote for remote, _ in REMOTES.values()}.values())
+
+
+# The tab color names mb supports, with the same values
+RGB = {"red": (220, 50, 47), "green": (76, 175, 80), "blue": (33, 150, 243), "yellow": (255, 235, 59),
+       "orange": (255, 152, 0), "purple": (156, 39, 176), "cyan": (0, 188, 212), "magenta": (255, 0, 255),
+       "pink": (233, 30, 99), "brown": (121, 85, 72), "gray": (158, 158, 158), "grey": (158, 158, 158)}
+
+
+def project_color(root):
+    """The project's tab_color as written in mb's data.sh, or ""."""
+    if root in REMOTES:
+        return REMOTES[root][0].colors.get(root, "")
+    try:
+        with open(os.path.join(root, ".mb-cloner", "data.sh"), errors="replace") as f:
+            found = re.findall(r"""^\s*tab_color=["']?(#?\w+)""", f.read(), re.M)
+    except OSError:
+        return ""
+    return found[-1].lower() if found else ""
+
+
+def project_rgb(root):
+    """The project's tab color as (r, g, b), or None."""
+    color = project_color(root)
+    if re.fullmatch("#[0-9a-f]{6}", color):
+        return tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+    return RGB.get(color)
+
+
+def terminal_color(rgb, colors):
+    """Number of the closest color in a terminal with that many colors."""
+    if colors >= 256:
+        steps = (0, 95, 135, 175, 215, 255)
+        palette = {16 + 36 * r + 6 * g + b: (steps[r], steps[g], steps[b])
+                   for r in range(6) for g in range(6) for b in range(6)}
+        palette.update({232 + i: (8 + 10 * i,) * 3 for i in range(24)})
+    else:
+        palette = {i: (205 * (i & 1), 205 * (i >> 1 & 1), 205 * (i >> 2 & 1)) for i in range(8)}
+    return min(palette, key=lambda i: sum((x - y) ** 2 for x, y in zip(palette[i], rgb)))
+
+
+def project_name(root):
+    return NAMES.get(root) or os.path.basename(REMOTES[root][1] if root in REMOTES else root)
+
+
+def is_project(path):
+    return (os.path.isfile(os.path.join(path, "mb"))
+            and os.path.isfile(os.path.join(path, ".mb-cloner", "data.sh")))
+
+
+def valid_folder(folder):
+    """mb uses the folder as the branch name too."""
+    return not folder.startswith("-") and run(
+        ["git", "check-ref-format", "--branch", folder]).returncode == 0
+
+
+def run_mb(root, command, agents):
+    """Runs `mb list` or `mb clear` in this terminal."""
+    if command == "clear":
+        busy = [a for a in agents if a.root == root and a.status not in (STOPPED, EXITED)]
+        if busy:
+            print("Careful, agents are still running in these clones:")
+            print("".join(f"  {a.folder}  ({a.status})\n" for a in busy), flush=True)
+    if root in REMOTES:
+        remote, path = REMOTES[root]
+        subprocess.call(remote.ssh(shlex.join([os.path.join(path, "mb"), command]), "-t"))
+        remote.call("rescan")
+    else:
+        subprocess.call([os.path.join(root, "mb"), command], cwd=root)
+
+
+def walk(root, max_depth):
+    """Yields folders below root (included), skipping hidden ones. Callers may prune `dirs`."""
+    for path, dirs, _ in os.walk(root):
+        git = os.path.isdir(os.path.join(path, ".git"))
+        depth = 0 if path == root else os.path.relpath(path, root).count(os.sep) + 1
+        dirs[:] = [] if depth >= max_depth else sorted(
+            d for d in dirs if not d.startswith(".") and d != "node_modules")
+        yield path, dirs, git
+
+
+def find_projects(base):
+    found = []
+    for path, dirs, _ in walk(base, 4):
+        if is_project(path):
+            found.append(path)
+            dirs[:] = []
+    return found
+
+
+def find_clones(root):
+    """Folder names of the clones in a project, at most 3 levels deep like mb itself."""
+    found = []
+    for path, dirs, git in walk(root, 3):
+        if git and path != root:
+            found.append(os.path.relpath(path, root))
+            dirs[:] = []
+    return found
+
+
+# ---------------------------------------------------------------- tmux
+
+def session_name(root, folder):
+    return "a" + hashlib.sha1(f"{root}\0{folder}".encode()).hexdigest()[:12]
+
+
+def write_tmux_conf():
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(TMUX_CONF, "w") as f:
+        f.write(TMUX_CONF_TEXT)
+
+
+def start_agent(root, folder, size):
+    """Runs `mb open` (or `mb clone` if the folder is new) in a detached tmux session.
+
+    On a machine without tmux it runs over ssh in a tmux session here."""
+    bridge, cwd = root in REMOTES, root
+    if bridge:
+        remote, path = REMOTES[root]
+        if remote.has_tmux:
+            return Agent(root, folder, WORKING,
+                         tmux=remote.call("start", root=path, folder=folder, size=size))
+        exists = remote.call("exists", path=os.path.join(path, folder))
+    else:
+        path, exists = root, os.path.exists(os.path.join(root, folder))
+    command = [os.path.join(path, "mb"), "open" if exists else "clone", folder]
+    if bridge:
+        # The agent dies with this connection, so sit out up to 10 minutes without network
+        command = remote.ssh(shlex.join(command), "-t", "-o", "ServerAliveInterval=30",
+                             "-o", "ServerAliveCountMax=20", "-o", "TCPKeepAlive=no")
+        cwd = os.path.expanduser("~")
+    name = session_name(root, folder)
+    # Without the KONSOLE_* variables, mb would not rename and recolor the dashboard's own tab.
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("KONSOLE_DBUS") and k not in ("TMUX", "TMUX_PANE")}
+    rgb = project_rgb(root)
+    style = "#[fg=#%02x%02x%02x]" % rgb if rgb else ""
+    meta = json.dumps({"root": root, "folder": folder}).encode().hex()
+    r = run(TMUX + ["new-session", "-d", "-s", name, "-c", cwd,
+                    "-x", str(size[0]), "-y", str(size[1]),
+                    *command,
+                    ";", "set-option", "-t", name, "@meta", meta,
+                    ";", "set-option", "-t", name, "@label",
+                    f"{style}{project_name(root)}#[default] / {folder}"], env=env)
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip() or "tmux failed")
+    return Agent(root, folder, WORKING, tmux=name, bridge=bridge)
+
+
+class KonsoleTab:
+    """While active, the Konsole tab shows an agent's title and color. Does nothing elsewhere."""
+
+    def __init__(self, title, color):
+        self.title, self.color, self.saved = title, color, None
+
+    def call(self, method, *args):
+        r = run([self.qdbus, os.environ.get("KONSOLE_DBUS_SERVICE", ""),
+                 os.environ["KONSOLE_DBUS_SESSION"], method, *args], timeout=2)
+        return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+    def apply(self, titles, color):
+        for context, title in enumerate(titles):  # 0: local tab title, 1: remote (ssh) tab title
+            self.call("setTabTitleFormat", str(context), title)
+        if color:
+            self.call("setTabColor", color)
+
+    def __enter__(self):
+        self.qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+        if not self.qdbus or not os.environ.get("KONSOLE_DBUS_SESSION"):
+            return
+        titles = [self.call("tabTitleFormat", "0"), self.call("tabTitleFormat", "1")]
+        color = self.call("tabColor")
+        if None in titles or color is None:
+            return  # cannot be restored later, so leave the tab alone
+        # Konsole reports a tab without a color as black
+        self.saved = titles, "transparent" if color in ("", "#000000") else color
+        self.apply([self.title] * 2, self.color)
+
+    def __exit__(self, *_):
+        if self.saved:
+            self.apply(*self.saved)
+
+
+def attach_agent(agent):
+    """Shows the agent in this terminal until Ctrl-Q. Returns False if the connection broke."""
+    if agent.far:
+        remote = REMOTES[agent.root][0]
+        command = shlex.join(remote.tmux + ["attach-session", "-t", "=" + agent.tmux])
+        return subprocess.call(remote.ssh(command, "-t")) != 255
+    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+    subprocess.call(TMUX + ["attach-session", "-t", "=" + agent.tmux], env=env)
+    return True
+
+
+def kill_agent(agent):
+    if agent.far:
+        REMOTES[agent.root][0].call("kill", name=agent.tmux)
+    else:
+        run(TMUX + ["kill-session", "-t", "=" + agent.tmux])
+
+
+def tmux_sessions():
+    fmt = "#{session_name} #{pane_pid} #{pane_dead} #{window_activity} #{pane_current_command} #{@meta}"
+    out = []
+    for line in run(TMUX + ["list-panes", "-a", "-F", fmt]).stdout.splitlines():
+        head, _, meta = line.rpartition(" ")
+        parts = head.split(" ", 4)
+        if len(parts) == 5 and meta:
+            meta = json.loads(bytes.fromhex(meta))
+            out.append({"name": parts[0], "pid": int(parts[1] or 0), "dead": parts[2] == "1",
+                        "activity": int(parts[3] or 0), "command": parts[4], **meta})
+    return out
+
+
+# ---------------------------------------------------------------- agents
+
+@dataclass
+class Agent:
+    root: str
+    folder: str
+    status: str = STOPPED
+    tmux: str = ""      # session name when managed by multimb
+    pid: int = 0        # Claude's pid
+    session: str = ""   # Claude's session id
+    title: str = ""
+    bridge: bool = False  # on another machine, but in a tmux here that holds the ssh connection
+    since: float = 0    # when the status last changed, 0 if that was before multimb started
+
+    @property
+    def project(self):
+        return project_name(self.root)
+
+    @property
+    def far(self):
+        """Whether to ask the other machine about it, instead of tmux here."""
+        return self.root in REMOTES and not self.bridge
+
+    @property
+    def key(self):
+        what = self.tmux or (f"pid{self.pid}" if self.pid else self.folder)
+        return f"{self.root}\0{what}"
+
+
+def claude_sessions():
+    r = run(["claude", "agents", "--json"])
+    try:
+        data = json.loads(r.stdout) if r.returncode == 0 else []
+    except ValueError:
+        return []
+    return [s for s in data if isinstance(s, dict) and s.get("pid") and s.get("cwd")]
+
+
+def claude_status(raw):
+    if raw in ("idle", None):
+        return IDLE
+    return WAITING if raw in ("waiting", "blocked") else WORKING
+
+
+def owner(cwd, projects, clones):
+    """(root, folder) of the project that a working directory belongs to, or None."""
+    for root in sorted(projects, key=len, reverse=True):
+        if cwd == root:
+            return root, "."
+        if cwd.startswith(root + os.sep):
+            rel = cwd[len(root) + 1:]
+            for c in clones.get(root, []):
+                if rel == c or rel.startswith(c + os.sep):
+                    return root, c
+            return root, rel
+    return None
+
+
+def collect(projects, clones):
+    """Builds the agent list from tmux, Claude Code and the clones on disk."""
+    sessions = {s["pid"]: s for s in claude_sessions()}
+    real = {os.path.realpath(p): p for p in projects}
+    agents, unmatched = [], []
+    for t in tmux_sessions():
+        a = Agent(t["root"], t["folder"], tmux=t["name"])
+        # mb exec's the agent, so the pane's process is the agent itself
+        s = sessions.pop(t["pid"], None)
+        if t["dead"]:
+            a.status = EXITED
+        elif s:
+            fill(a, s)
+        else:
+            unmatched.append((a, t))
+        agents.append(a)
+    for a, t in unmatched:  # agent started through a wrapper: match by folder instead
+        path = os.path.realpath(os.path.join(a.root, a.folder))
+        pid = next((p for p, s in sessions.items()
+                    if s["cwd"] == path and is_descendant(p, t["pid"])), None)
+        if pid:
+            fill(a, sessions.pop(pid))
+        elif time.time() - t["activity"] < QUIET_SECONDS:  # still cloning, or not Claude
+            a.status = WORKING
+        else:  # Claude registers its session only after the "trust this folder" question
+            a.status = WAITING if t["command"] == "claude" else IDLE
+    for s in sessions.values():
+        where = owner(s["cwd"], list(real), {r: clones.get(p, []) for r, p in real.items()})
+        if where:
+            a = Agent(real[where[0]], where[1])
+            fill(a, s)
+            agents.append(a)
+    running = {(a.root, a.folder) for a in agents}
+    agents += [Agent(r, c) for r in projects for c in clones.get(r, []) if (r, c) not in running]
+    return agents
+
+
+def fill(agent, s):
+    agent.pid, agent.session = s["pid"], s.get("sessionId", "")
+    agent.title, agent.status = s.get("name") or "", claude_status(s.get("status"))
+
+
+def is_descendant(pid, ancestor):
+    for _ in range(10):
+        if pid == ancestor:
+            return True
+        out = run(["ps", "-o", "ppid=", "-p", str(pid)]).stdout.strip()
+        if not out.isdigit() or int(out) <= 1:
+            return False
+        pid = int(out)
+    return False
+
+
+class Tracker:
+    """Remembers earlier states, to tell "just finished" from "idle"."""
+
+    def __init__(self):
+        self.seen = {}  # key -> (raw status, since, finished and not looked at yet)
+        self.just_finished = []  # agents that became "finished" in the latest update
+        self.lock = threading.Lock()
+
+    def update(self, agents):
+        now = time.time()
+        with self.lock:
+            new, self.just_finished = {}, []
+            for a in agents:
+                old = self.seen.get(a.key)
+                if old is None:
+                    entry = (a.status, 0, False)
+                elif old[0] == a.status or a.status == OFFLINE:
+                    entry = old
+                else:
+                    entry = (a.status, now, a.status == IDLE)
+                    if entry[2]:
+                        self.just_finished.append(a)
+                new[a.key] = entry
+                a.since = entry[1]
+                if entry[2] and a.status != OFFLINE:
+                    a.status = DONE
+            self.seen = new
+        agents.sort(key=lambda a: (ORDER.index(a.status), a.project, a.folder))
+        return agents
+
+    def mark_seen(self, agent):
+        with self.lock:
+            if agent.key in self.seen:
+                raw, since, _ = self.seen[agent.key]
+                self.seen[agent.key] = (raw, since, False)
+        if agent.status == DONE:
+            agent.status = IDLE
+
+
+# ---------------------------------------------------------------- previews and focus
+
+def clean(text):
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text.expandtabs(4))
+
+
+def preview(agent):
+    if agent.tmux:
+        out = run(TMUX + ["capture-pane", "-p", "-t", f"={agent.tmux}:"]).stdout
+        return clean(out).rstrip().splitlines()
+    if agent.session:
+        return transcript_tail(agent.session) or ["(no messages yet)"]
+    return ["Not running. Press Enter to start the agent here."]
+
+
+def transcript_tail(session):
+    """The latest messages of a Claude session that runs in another terminal."""
+    home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    files = glob.glob(os.path.join(home, "projects", "*", glob.escape(session) + ".jsonl"))
+    if not files:
+        return []
+    with open(files[0], "rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - 256 * 1024))
+        raw = f.read().decode(errors="replace").splitlines()
+    lines = []
+    for item in raw:
+        try:
+            d = json.loads(item)
+        except ValueError:
+            continue  # the first line is usually cut
+        if not isinstance(d, dict) or d.get("type") not in ("user", "assistant") or d.get("isMeta"):
+            continue
+        content = (d.get("message") or {}).get("content")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        for block in content or []:
+            if block.get("type") == "text":
+                mark = "> " if d["type"] == "user" else ""
+                lines += (mark + clean(block["text"])).splitlines() + [""]
+            elif block.get("type") == "tool_use":
+                arg = block.get("input") or {}
+                detail = arg.get("description") or arg.get("file_path") or arg.get("command") or ""
+                lines.append(clean(f"  [{block.get('name')}] {detail}").replace("\n", " "))
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def focus_konsole_tab(pid):
+    """Switches Konsole to the tab a process runs in. Returns whether that worked."""
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            env = dict(e.split("=", 1) for e in f.read().decode(errors="replace").split("\0") if "=" in e)
+    except OSError:
+        return False
+    qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+    tab = env.get("KONSOLE_DBUS_SESSION", "").rsplit("/", 1)[-1]
+    if not qdbus or not tab.isdigit():
+        return False
+    return run([qdbus, env.get("KONSOLE_DBUS_SERVICE", ""), env.get("KONSOLE_DBUS_WINDOW", ""),
+                "org.kde.konsole.Window.setCurrentSession", tab]).returncode == 0
+
+
+# ---------------------------------------------------------------- remote machines
+
+# The other machine needs no multimb: this file is sent over ssh and runs serve() there.
+READY = "multimb-ready"
+BOOTSTRAP = f"""
+import base64, sys, types
+print("{READY}", flush=True)
+m = types.ModuleType("multimb_remote")
+sys.modules[m.__name__] = m
+exec(compile(base64.b64decode(sys.stdin.readline()), "multimb", "exec"), m.__dict__)
+m.serve()
+"""
+SSH_OPTIONS = ["-o", "RemoteCommand=none", "-o", "ConnectTimeout=10",
+               "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"]
+
+
+class Remote:
+    """A machine reached over ssh. One connection stays open and answers JSON lines."""
+
+    def __init__(self, ssh):
+        self.argv = shlex.split(ssh)
+        self.label = self.argv[-1]
+        self.roots = {}         # path there -> root
+        self.agents, self.colors, self.tmux = [], {}, []
+        self.want = None        # agent to preview
+        self.preview = None, []  # its key, lines
+        self.problem = "connecting..."  # "" while connected
+        self.has_tmux = True
+        self.proc, self.lock, self.wake = None, threading.Lock(), threading.Event()
+
+    def ssh(self, command, *options):
+        # Through an interactive login shell, so that PATH is the one you have in a terminal
+        return [self.argv[0], *options, *SSH_OPTIONS, *self.argv[1:],
+                'exec "$SHELL" -lic ' + shlex.quote("exec " + command)]
+
+    def connect(self):
+        with tempfile.TemporaryFile() as log:
+            # BatchMode: never ask for a password in the middle of the dashboard
+            self.proc = subprocess.Popen(
+                self.ssh("python3 -u -c " + shlex.quote(BOOTSTRAP), "-T", "-o", "BatchMode=yes"),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, start_new_session=True)
+            for line in self.proc.stdout:  # skip whatever the shell's startup files print
+                if READY.encode() in line:
+                    break
+            else:
+                self.proc.wait()
+                log.seek(0)
+                lines = [x for x in log.read().decode(errors="replace").splitlines()
+                         if x.strip() and "job control" not in x and "process group" not in x]
+                raise ConnectionError(clean(lines[-1]) if lines else "connection closed")
+        with open(os.path.realpath(__file__), "rb") as f:
+            self.proc.stdin.write(base64.b64encode(f.read()) + b"\n")
+        info = self.request("setup", names={path: NAMES.get(root, "") for path, root in self.roots.items()})
+        self.tmux, self.has_tmux = info["tmux"], info["has_tmux"]
+        self.colors = {self.roots[path]: color for path, color in info["colors"].items()}
+
+    def request(self, op, **args):
+        self.proc.stdin.write(json.dumps({"op": op, "args": args}).encode() + b"\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise ConnectionError("connection lost")
+        answer = json.loads(line)
+        if "error" in answer:
+            raise RuntimeError(answer["error"])
+        return answer["result"]
+
+    def call(self, op, **args):
+        """A request from the dashboard; fails at once when there is no connection."""
+        if self.problem:
+            raise ConnectionError(f"{self.label}: {self.problem}")
+        with self.lock:
+            if not self.proc:
+                raise ConnectionError(f"{self.label}: connection lost")
+            result = self.request(op, **args)
+        self.wake.set()
+        return result
+
+    def close(self):
+        if self.proc:
+            self.proc.kill()
+            self.proc.wait()
+            self.proc.stdin = self.proc.stdout = None
+        self.proc = None
+
+    def refresh(self):
+        with self.lock:
+            try:
+                if not self.proc:
+                    self.connect()
+                want = self.want
+                answer = self.request("poll", want=want and {**asdict(want), "root": REMOTES[want.root][1]})
+            except Exception:
+                self.close()
+                raise
+        self.agents = [Agent(**{**a, "root": self.roots[a["root"]]}) for a in answer["agents"]
+                       if a["root"] in self.roots]
+        self.preview = want and want.key, answer["lines"]
+        self.problem = ""
+
+    def loop(self):
+        while True:
+            self.wake.clear()
+            try:
+                self.refresh()
+            except Exception as e:  # keep the last known agents and try again
+                self.problem = str(e) or repr(e)
+                self.agents = [a if a.status == STOPPED else replace(a, status=OFFLINE) for a in self.agents]
+            self.wake.wait(5 if self.problem else 1)
+
+
+def add_remote_agents(agents):
+    """Adds the agents of the other machines to the ones found here."""
+    others = [replace(a) for remote in all_remotes() for a in remote.agents]
+    for a in agents:
+        if a.root not in REMOTES:
+            continue
+        a.bridge = True
+        same = [o for o in others if (o.root, o.folder) == (a.root, a.folder) and not o.tmux]
+        if a.status != EXITED:
+            # The other machine knows Claude's real status
+            match = next((o for o in same if o.pid), None)
+            if match:
+                a.status, a.title, a.session = match.status, match.title, match.session
+                others.remove(match)
+            if REMOTES[a.root][0].problem:
+                a.status = OFFLINE
+        others = [o for o in others if not (o.status == STOPPED and o in same)]
+    return agents + others
+
+
+def serve():
+    """Runs on the other machine: answers the requests of Remote until the connection closes."""
+    clones, scanned = {}, 0
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+            op, args, result = request["op"], request["args"], None
+            if op == "setup":
+                NAMES.update(args["names"])
+                write_tmux_conf()
+                result = {"tmux": TMUX, "has_tmux": bool(shutil.which("tmux")), "colors": {p: project_color(p) for p in NAMES}}
+            elif op == "find":
+                result = find_projects(os.path.abspath(os.path.expanduser(args["path"])))
+            elif op == "poll":
+                if time.time() - scanned > 15:
+                    scanned = time.time()
+                    clones = {p: find_clones(p) for p in NAMES}
+                result = {"agents": [asdict(a) for a in collect(list(NAMES), clones)],
+                          "lines": preview(Agent(**args["want"])) if args["want"] else []}
+            elif op == "start":
+                result = start_agent(**args).tmux
+            elif op == "exists":
+                result = os.path.exists(args["path"])
+            elif op == "kill":
+                kill_agent(Agent("", "", tmux=args["name"]))
+            elif op == "rescan":
+                scanned = 0
+            answer = {"result": result}
+        except Exception as e:
+            answer = {"error": str(e) or repr(e)}
+        print(json.dumps(answer), flush=True)
+
+
+# ---------------------------------------------------------------- dashboard
+
+HELP = "Enter view | n clone  o open  l list  c clear | r restart  x stop  a all clones  / filter  q quit"
+
+
+class Dashboard:
+    def __init__(self, scr, projects):
+        self.scr, self.projects = scr, projects
+        self.tracker = Tracker()
+        self.agents, self.lines = [], []
+        self.selected = None  # key of the selected agent
+        self.attached = None  # key of the agent that is open right now
+        self.show_all, self.filter, self.message = False, "", ""
+        self.loaded, self.scanned = False, 0  # scanned: when the clones were last looked up
+        self.wake = threading.Event()
+        curses.curs_set(0)
+        curses.use_default_colors()
+        colors = {WORKING: curses.COLOR_YELLOW, WAITING: curses.COLOR_RED, DONE: curses.COLOR_GREEN,
+                  IDLE: -1, EXITED: curses.COLOR_MAGENTA, OFFLINE: curses.COLOR_RED, STOPPED: -1}
+        self.attr = {}
+        for i, (status, color) in enumerate(colors.items(), 1):
+            curses.init_pair(i, color, -1)
+            self.attr[status] = curses.color_pair(i)
+        self.attr[WAITING] |= curses.A_BOLD
+        self.attr[DONE] |= curses.A_BOLD
+        self.attr[STOPPED] |= curses.A_DIM
+        self.project_attr = {}
+        scr.timeout(250)
+        for target in [self.poll] + [remote.loop for remote in all_remotes()]:
+            threading.Thread(target=target, daemon=True).start()
+
+    def color(self, root):
+        """Attribute for a project's name. Remote colors are known once connected."""
+        if root in REMOTES and root not in REMOTES[root][0].colors:
+            return 0
+        if root not in self.project_attr:
+            rgb, pair = project_rgb(root), len(ORDER) + 1 + len(self.project_attr)
+            self.project_attr[root] = 0
+            if rgb and pair < curses.COLOR_PAIRS:
+                curses.init_pair(pair, terminal_color(rgb, curses.COLORS), -1)
+                self.project_attr[root] = curses.color_pair(pair)
+        return self.project_attr[root]
+
+    def poll(self):
+        clones, local = {}, [p for p in self.projects if p not in REMOTES]
+        while True:
+            self.wake.clear()
+            try:
+                if time.time() - self.scanned > 15:
+                    self.scanned = time.time()
+                    clones = {p: find_clones(p) for p in local}
+                self.agents = self.tracker.update(add_remote_agents(collect(local, clones)))
+                self.ring(self.tracker.just_finished)
+                self.loaded = True
+                current = self.current()
+                if current and not current.far:
+                    self.lines = preview(current)
+            except Exception as e:  # keep polling; show what went wrong
+                self.message = f"refresh failed: {e!r}"
+            self.wake.wait(1)
+
+    def ring(self, finished):
+        """Plays the user's sound, or else rings the terminal bell, also while an agent is open."""
+        sound = finished_sound()
+        if sound:
+            # Claude on this machine is left to its own Stop hook, so the sound is not played twice
+            if any(a.root in REMOTES or not a.pid for a in finished):
+                threading.Thread(target=run, args=(sound,), daemon=True).start()
+        # The open agent and those in other terminals here: their own bell is heard already
+        elif any(a.key != self.attached and (a.tmux or a.root in REMOTES) for a in finished):
+            os.write(sys.stdout.fileno(), b"\a")  # not curses.beep(): this is not the curses thread
+
+    def visible(self):
+        words = self.filter.lower().split()
+        return [a for a in self.agents
+                if (self.show_all or self.filter or a.status != STOPPED)
+                and all(w in f"{a.project}/{a.folder} {a.title} {a.status}".lower() for w in words)]
+
+    def current(self):
+        rows = self.visible()
+        return next((a for a in rows if a.key == self.selected), rows[0] if rows else None)
+
+    def put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h and x < w - 1:
+            try:
+                self.scr.addnstr(y, x, text, w - x - 1, attr)
+            except curses.error:
+                pass
+
+    def draw(self):
+        self.scr.erase()
+        h, w = self.scr.getmaxyx()
+        rows, current = self.visible(), self.current()
+        count = {s: sum(a.status == s for a in self.agents) for s in ORDER}
+        self.put(0, 0, " multimb ", curses.A_REVERSE | curses.A_BOLD)
+        x = 11
+        for s in (WAITING, DONE, WORKING, IDLE):
+            text = f"{ICON[s]} {count[s]} {s}"
+            self.put(0, x, text, self.attr[s])
+            x += len(text) + 3
+        problems = [f"{remote.label}: {remote.problem}" for remote in all_remotes() if remote.problem]
+        self.put(1, 1, "   ".join(problems), self.attr[OFFLINE])
+        if self.filter:
+            self.put(0, x, f"filter: {self.filter}")
+        list_h = max(3, min(len(rows), (h - 4) // 2))
+        index = rows.index(current) if current else 0
+        top = max(0, index - list_h + 1)
+        wide = min(max([len(f"{a.project}/{a.folder}") for a in rows] + [10]), max(20, w // 2))
+        for y, a in enumerate(rows[top:top + list_h], 2):
+            base = (curses.A_REVERSE if a is current else 0) | (curses.A_DIM if a.status == STOPPED else 0)
+            name = f"{a.project}/{a.folder}"[:wide]
+            where = ("[stops if disconnected] " if a.bridge
+                     else "" if a.tmux or a.status == STOPPED else "[other terminal] ")
+            head = f" {ICON[a.status]} {a.status:<9} {age(a.since):>4}  "
+            self.put(y, 0, f"{head}{name:<{wide}}  {where}{clean(a.title)}".ljust(w), base)
+            self.put(y, 0, head, base | self.attr[a.status])
+            self.put(y, len(head), a.project[:wide], base | self.color(a.root))
+        if not rows:
+            self.put(2, 1, "No agents running. Press n for a new one, a to list all clones."
+                     if self.loaded else "Loading...")
+        sep = 2 + list_h
+        self.put(sep, 0, "─" * w, curses.A_DIM)
+        if current:
+            self.put(sep, 2, f" {current.project}/{current.folder} ")
+            self.put(sep, 3, current.project, self.color(current.root))
+        lines = self.lines
+        if current and current.far:
+            remote = REMOTES[current.root][0]
+            if remote.want is None or remote.want.key != current.key:
+                remote.want = replace(current)
+                remote.wake.set()
+            lines = remote.preview[1] if remote.preview[0] == current.key else []
+        room = h - sep - 2
+        if room > 0:
+            for y, line in enumerate(lines[-room:], sep + 1):
+                self.put(y, 1, line)
+        self.put(h - 1, 0, (self.message or HELP).ljust(w), curses.A_REVERSE)
+        self.scr.refresh()
+
+    def ask(self, prompt):
+        """One-line text input. Returns None when cancelled with Escape."""
+        text = ""
+        self.scr.timeout(-1)
+        curses.curs_set(1)
+        try:
+            while True:
+                h, w = self.scr.getmaxyx()
+                self.put(h - 1, 0, f"{prompt}{text}".ljust(w), curses.A_REVERSE)
+                self.scr.move(h - 1, min(len(prompt + text), w - 1))
+                try:
+                    c = self.scr.get_wch()
+                except curses.error:
+                    continue
+                if c in ("\n", "\r", curses.KEY_ENTER):
+                    return text.strip()
+                if c == "\x1b":
+                    return None
+                if c in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                    text = text[:-1]
+                elif isinstance(c, str) and c.isprintable():
+                    text += c
+        finally:
+            curses.curs_set(0)
+            self.scr.timeout(250)
+
+    def confirm(self, question):
+        return (self.ask(question + " [y/N] ") or "").lower() == "y"
+
+    def pick(self, title, labels, index=0, heads=()):
+        """Full-screen menu. Returns the chosen index, or None when cancelled.
+
+        heads: optional (text, attribute) per label, drawn over its start to color it."""
+        self.scr.timeout(-1)
+        try:
+            while True:
+                self.scr.erase()
+                h, _ = self.scr.getmaxyx()
+                self.put(0, 0, f"{title}  (Enter select, Esc cancel)", curses.A_BOLD)
+                top = max(0, index - (h - 3))
+                for y, label in enumerate(labels[top:top + h - 2]):
+                    base = curses.A_REVERSE if top + y == index else 0
+                    self.put(y + 2, 1, f" {label} ", base)
+                    if heads:
+                        text, attr = heads[top + y]
+                        self.put(y + 2, 2, text, base | attr)
+                self.scr.refresh()
+                c = self.scr.getch()
+                if c in (curses.KEY_UP, ord("k")):
+                    index = max(0, index - 1)
+                elif c in (curses.KEY_DOWN, ord("j")):
+                    index = min(len(labels) - 1, index + 1)
+                elif c in (10, 13, curses.KEY_ENTER):
+                    return index
+                elif c in (27, ord("q")):
+                    return None
+        finally:
+            self.scr.timeout(250)
+
+    def pick_project(self, command):
+        current = self.current()
+        index = self.projects.index(current.root) if current and current.root in self.projects else 0
+        index = self.pick(f"{command}: which project?",
+                          [f"{project_name(p):<24} {p}" for p in self.projects], index,
+                          [(project_name(p), self.color(p)) for p in self.projects])
+        return None if index is None else self.projects[index]
+
+    def attach(self, agent):
+        curses.def_prog_mode()
+        curses.endwin()
+        self.attached = agent.key
+        try:
+            with KonsoleTab(f"{agent.project} {agent.folder}", project_color(agent.root)):
+                if not attach_agent(agent):
+                    self.message = "Connection lost. The agent keeps running there."
+        finally:
+            self.attached = None
+        curses.reset_prog_mode()
+        curses.curs_set(0)
+        self.scr.clear()
+        self.tracker.mark_seen(agent)
+
+    def start(self, root, folder):
+        size = shutil.get_terminal_size((120, 40))
+        agent = start_agent(root, folder, list(size))
+        self.selected = agent.key
+        # List it right away instead of after the next refresh
+        self.agents = [agent] + [a for a in self.agents
+                                 if a.key != agent.key
+                                 and not (a.status == STOPPED and (a.root, a.folder) == (root, folder))]
+        self.attach(agent)
+
+    def open(self, a):
+        if a.status == OFFLINE and not a.bridge:
+            self.message = "No connection to that machine right now; retrying."
+        elif a.tmux:
+            self.attach(a)
+        elif a.pid and a.root in REMOTES:
+            self.tracker.mark_seen(a)
+            self.message = "That agent runs in a terminal on the other machine; its messages are shown above."
+        elif a.pid:
+            self.tracker.mark_seen(a)
+            self.message = ("Switched Konsole to that agent's tab." if focus_konsole_tab(a.pid)
+                            else "That agent runs in another terminal; its messages are shown above.")
+        else:
+            self.start(a.root, a.folder)
+
+    def new(self):
+        root = self.pick_project("clone")
+        if not root:
+            return
+        self.draw()
+        folder = self.ask(f"{project_name(root)}: branch / folder name: ")
+        if not folder:
+            return
+        if not valid_folder(folder):
+            self.message = f"'{folder}' is not a valid branch name"
+            return
+        running = next((a for a in self.agents
+                        if (a.root, a.folder) == (root, folder) and a.status != STOPPED), None)
+        if running:
+            self.selected = running.key
+            self.open(running)
+        else:
+            self.start(root, folder)
+
+    def open_clone(self):
+        root = self.pick_project("open")
+        if not root:
+            return
+        clones = sorted((a for a in self.agents if a.root == root), key=lambda a: a.folder)
+        if not clones:
+            self.message = f"{project_name(root)} has no clones yet. Press n to clone one."
+            return
+        wide = max(len(a.folder) for a in clones)
+        index = self.pick(f"open: which clone of {project_name(root)}?",
+                          [f"{a.folder:<{wide}}  {ICON[a.status]} {a.status}" for a in clones])
+        if index is not None:
+            self.selected = clones[index].key
+            self.open(clones[index])
+
+    def mb(self, command):
+        root = self.pick_project(command)
+        if not root:
+            return
+        curses.def_prog_mode()
+        curses.endwin()
+        print(f"\n{project_name(root)}: mb {command}\n", flush=True)
+        try:
+            run_mb(root, command, self.agents)
+            input("\nPress Enter to go back to multimb ")
+        except (KeyboardInterrupt, EOFError):
+            pass
+        except (OSError, RuntimeError) as e:
+            self.message = str(e)
+        curses.reset_prog_mode()
+        curses.curs_set(0)
+        self.scr.clear()
+        self.scanned = 0  # clones may be gone
+
+    def close(self, a):
+        if not a.tmux:
+            self.message = "Only agents started from multimb can be closed here."
+        elif a.status == EXITED or self.confirm(f"Stop the agent in {a.project}/{a.folder}? The clone stays."):
+            kill_agent(a)
+
+    def restart(self, a):
+        if not a.tmux:
+            self.message = "Only agents started from multimb can be restarted here."
+        elif a.status == EXITED or self.confirm(f"Restart the agent in {a.project}/{a.folder}?"):
+            kill_agent(a)
+            self.start(a.root, a.folder)
+
+    def move(self, step):
+        rows, current = self.visible(), self.current()
+        if current:
+            index = max(0, min(len(rows) - 1, rows.index(current) + step))
+            self.selected = rows[index].key
+            self.lines = []
+
+    def loop(self):
+        while True:
+            current = self.current()
+            if current:
+                self.selected = current.key  # stay on this agent when the order changes
+            self.draw()
+            c = self.scr.getch()
+            if c == -1:
+                continue
+            self.message = ""
+            try:
+                if c in (ord("q"), 17):
+                    return
+                elif c in (curses.KEY_UP, ord("k")):
+                    self.move(-1)
+                elif c in (curses.KEY_DOWN, ord("j")):
+                    self.move(1)
+                elif c == ord("a"):
+                    self.show_all = not self.show_all
+                elif c == ord("/"):
+                    self.filter = self.ask("Filter: ") or ""
+                elif c == 27:
+                    self.filter = ""
+                elif c == ord("n"):
+                    self.new()
+                elif c == ord("o"):
+                    self.open_clone()
+                elif c == ord("l"):
+                    self.mb("list")
+                elif c == ord("c"):
+                    self.mb("clear")
+                elif current and c in (10, 13, curses.KEY_ENTER):
+                    self.open(current)
+                elif current and c == ord("x"):
+                    self.close(current)
+                elif current and c == ord("r"):
+                    self.restart(current)
+            except (OSError, RuntimeError) as e:
+                self.message = str(e)
+            self.wake.set()
+
+
+def age(since):
+    if not since:
+        return ""
+    s = int(time.time() - since)
+    return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h"
+
+
+# ---------------------------------------------------------------- commands
+
+USAGE = """\
+Usage: multimb [command]
+
+  (no command)   Open the dashboard
+  add <folder>   Register the mb installs found in <folder> (searches 4 levels deep)
+  add <folder> <name>
+                 Register one mb install under a name, or rename it: add ~/Dev/app "My dart app"
+  remoteadd <ssh command> <folder> [name]
+                 The same for a folder on another machine: remoteadd "ssh me@mac" "~/Dev/app" "Mac app"
+  list           Print the running agents and exit
+"""
+
+
+def register(found, where, name="", ssh=""):
+    """Adds the found projects to the projects file, or renames the ones already there."""
+    name = " ".join(name.split())
+    rows = read_projects_file()
+    if not found:
+        sys.exit(f"No configured mb install found in {where}")
+    if name and len(found) > 1:
+        sys.exit("A name needs a single project, but this folder has several:\n  " + "\n  ".join(found))
+    for path in found:
+        row = next((r for r in rows if r[0] == path and r[2] == ssh), None)
+        state = "added" if not row else "renamed" if name else "already added"
+        if not row:
+            row = [path, "", ssh]
+            rows.append(row)
+        row[1] = name or row[1]
+        print(f"{state}  {path}" + (f"  ({row[1]})" if row[1] else ""))
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(PROJECTS_FILE, "w") as f:
+        f.writelines("\t".join(row).rstrip("\t") + "\n" for row in rows)
+
+
+def cmd_add(base, name=""):
+    base = os.path.abspath(os.path.expanduser(base))
+    register(find_projects(base), base, name)
+
+
+def cmd_remoteadd(ssh, path, name=""):
+    argv = shlex.split(ssh)
+    if len(argv) == 1 and argv[0] != "ssh":
+        argv.insert(0, "ssh")
+    if len(argv) < 2 or os.path.basename(argv[0]) != "ssh":
+        sys.exit('The first argument must be an ssh command, like "ssh me@mac"')
+    ssh = shlex.join(argv)
+    remote = Remote(ssh)
+    # Once with questions allowed, so that ssh can ask to trust a new host
+    if subprocess.call([argv[0], "-T", *SSH_OPTIONS, *argv[1:], "true"], stdout=subprocess.DEVNULL):
+        sys.exit(f"Could not connect with: {ssh}")
+    try:
+        remote.connect()
+        found = remote.request("find", path=path)
+    except (OSError, RuntimeError) as e:
+        sys.exit(f"{remote.label}: {e}\nmultimb needs to log in without a password (see ssh-copy-id), "
+                 "and python3 on that machine.")
+    finally:
+        remote.close()
+    register(found, f"{path} on {remote.label}", name, ssh)
+    if not remote.has_tmux:
+        print(f"Note: {remote.label} has no tmux, so agents you start there stop if the connection breaks.")
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["add"] and len(args) in (2, 3):
+        return cmd_add(*args[1:])
+    if args[:1] == ["remoteadd"] and len(args) in (3, 4):
+        return cmd_remoteadd(*args[1:])
+    if args and args != ["list"]:
+        print(USAGE, end="")
+        return 0 if args[0] in ("-h", "--help", "help") else 1
+    projects = load_projects()
+    if not projects:
+        sys.exit("No projects yet. Run: multimb add <folder that contains your mb installs>")
+    local = [p for p in projects if p not in REMOTES]
+    if local and not shutil.which("tmux"):
+        sys.exit("multimb needs tmux")
+    write_tmux_conf()
+    if args == ["list"]:
+        agents = collect(local, {p: find_clones(p) for p in local})
+        for remote in all_remotes():
+            try:
+                remote.refresh()
+            except (OSError, ValueError, RuntimeError) as e:
+                print(f"{remote.label}: {e}", file=sys.stderr)
+            remote.close()
+        agents = add_remote_agents(agents)
+        for a in sorted(agents, key=lambda a: (ORDER.index(a.status), a.project, a.folder)):
+            if a.status != STOPPED:
+                print(f"{a.status:<10} {a.project}/{a.folder}  {clean(a.title)}")
+        return 0
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        sys.exit("The dashboard needs a terminal; use `multimb list` in scripts.")
+    os.environ.setdefault("ESCDELAY", "25")
+    curses.wrapper(lambda scr: Dashboard(scr, projects).loop())
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass
